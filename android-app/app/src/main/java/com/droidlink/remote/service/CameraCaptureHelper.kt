@@ -1,0 +1,381 @@
+package com.droidlink.remote.service
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.Image
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Base64
+import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+
+object CameraCaptureHelper {
+
+    private val streaming = AtomicBoolean(false)
+    private var streamCamera: CameraDevice? = null
+    private var streamReader: ImageReader? = null
+    private var streamThread: HandlerThread? = null
+    private var lastStreamFrameAt = 0L
+
+    fun isStreaming(): Boolean = streaming.get()
+
+    fun stopLiveStream() {
+        streaming.set(false)
+        try { streamCamera?.close() } catch (_: Exception) {}
+        try { streamReader?.close() } catch (_: Exception) {}
+        try { streamThread?.quitSafely() } catch (_: Exception) {}
+        streamCamera = null
+        streamReader = null
+        streamThread = null
+    }
+
+    fun startLiveStream(
+        context: Context,
+        useFront: Boolean,
+        onFrameBase64: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            onError("Hedef cihazda Kamera izni verilmemiş!")
+            return
+        }
+
+        stopLiveStream()
+        streaming.set(true)
+
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val wantedFacing = if (useFront) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+        val cameraId = manager.cameraIdList.firstOrNull { id ->
+            manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == wantedFacing
+        } ?: manager.cameraIdList.firstOrNull()
+
+        if (cameraId == null) {
+            streaming.set(false)
+            onError("Kamera bulunamadı")
+            return
+        }
+
+        val sensorOrient = manager.getCameraCharacteristics(cameraId)
+            .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+
+        val thread = HandlerThread("DroidLinkCamStream").apply { start() }
+        val handler = Handler(thread.looper)
+        val reader = ImageReader.newInstance(480, 360, ImageFormat.YUV_420_888, 2)
+        streamThread = thread
+        streamReader = reader
+
+        reader.setOnImageAvailableListener({ r ->
+            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                if (!streaming.get()) return@setOnImageAvailableListener
+                val now = System.currentTimeMillis()
+                if (now - lastStreamFrameAt < 110L) return@setOnImageAvailableListener
+                lastStreamFrameAt = now
+
+                val jpeg = yuvToRotatedJpeg(img, sensorOrient, useFront, 50)
+                if (jpeg != null) {
+                    onFrameBase64(Base64.encodeToString(jpeg, Base64.NO_WRAP))
+                }
+            } catch (_: Exception) {
+            } finally {
+                img.close()
+            }
+        }, handler)
+
+        try {
+            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    if (!streaming.get()) {
+                        camera.close()
+                        return
+                    }
+                    streamCamera = camera
+                    try {
+                        val surface = reader.surface
+                        @Suppress("DEPRECATION")
+                        camera.createCaptureSession(
+                            listOf(surface),
+                            object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(session: CameraCaptureSession) {
+                                    if (!streaming.get()) return
+                                    try {
+                                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                            addTarget(surface)
+                                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                        }
+                                        session.setRepeatingRequest(req.build(), null, handler)
+                                    } catch (e: Exception) {
+                                        onError("Canlı kamera başlatılamadı: ${e.message}")
+                                        stopLiveStream()
+                                    }
+                                }
+
+                                override fun onConfigureFailed(session: CameraCaptureSession) {
+                                    onError("Kamera akışı yapılandırılamadı")
+                                    stopLiveStream()
+                                }
+                            },
+                            handler
+                        )
+                    } catch (e: Exception) {
+                        onError("Kamera akışı hatası: ${e.message}")
+                        stopLiveStream()
+                    }
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    stopLiveStream()
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    onError("Kamera hata kodu: $error")
+                    stopLiveStream()
+                }
+            }, handler)
+        } catch (e: SecurityException) {
+            onError("Kamera izni reddedildi")
+            stopLiveStream()
+        } catch (e: Exception) {
+            onError("Kamera açılamadı: ${e.message}")
+            stopLiveStream()
+        }
+    }
+
+    fun captureSinglePhotoBase64(
+        context: Context,
+        useFront: Boolean = false,
+        onResult: (String?) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            onError("Hedef cihazda Kamera izni verilmemiş!")
+            return
+        }
+
+        val wasStreaming = streaming.get()
+        if (wasStreaming) stopLiveStream()
+
+        val wantedFacing = if (useFront) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val cameraId = manager.cameraIdList.firstOrNull { id ->
+            val facing = manager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.LENS_FACING)
+            facing == wantedFacing
+        } ?: manager.cameraIdList.firstOrNull()
+
+        if (cameraId == null) {
+            onError("Kamera bulunamadı")
+            return
+        }
+
+        val sensorOrient = manager.getCameraCharacteristics(cameraId)
+            .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+
+        val thread = HandlerThread("DroidLinkCam").apply { start() }
+        val handler = Handler(thread.looper)
+        val reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 1)
+
+        var cameraRef: CameraDevice? = null
+
+        fun cleanup() {
+            try { cameraRef?.close() } catch (_: Exception) {}
+            try { reader.close() } catch (_: Exception) {}
+            try { thread.quitSafely() } catch (_: Exception) {}
+        }
+
+        reader.setOnImageAvailableListener({ r ->
+            val img = r.acquireLatestImage()
+            try {
+                if (img != null) {
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp != null) {
+                        val rotated = rotateBitmap(bmp, sensorOrient, useFront)
+                        val out = ByteArrayOutputStream()
+                        rotated.compress(Bitmap.CompressFormat.JPEG, 60, out)
+                        rotated.recycle()
+                        onResult(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                    } else {
+                        onResult(null)
+                    }
+                } else {
+                    onResult(null)
+                }
+            } catch (e: Exception) {
+                onError("Fotoğraf işleme hatası: ${e.message}")
+            } finally {
+                img?.close()
+                cleanup()
+            }
+        }, handler)
+
+        try {
+            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    cameraRef = camera
+                    try {
+                        val surface = reader.surface
+                        @Suppress("DEPRECATION")
+                        camera.createCaptureSession(
+                            listOf(surface),
+                            object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(session: CameraCaptureSession) {
+                                    try {
+                                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                                            addTarget(surface)
+                                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                        }
+                                        session.capture(req.build(), null, handler)
+                                    } catch (e: Exception) {
+                                        onError("Çekim hatası: ${e.message}")
+                                        cleanup()
+                                    }
+                                }
+
+                                override fun onConfigureFailed(session: CameraCaptureSession) {
+                                    onError("Kamera oturumu açılamadı")
+                                    cleanup()
+                                }
+                            },
+                            handler
+                        )
+                    } catch (e: Exception) {
+                        onError("Kamera hatası: ${e.message}")
+                        cleanup()
+                    }
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    cleanup()
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    onError("Kamera hata kodu: $error")
+                    cleanup()
+                }
+            }, handler)
+        } catch (e: SecurityException) {
+            onError("Kamera izni reddedildi")
+            cleanup()
+        } catch (e: Exception) {
+            onError("Kamera açılamadı: ${e.message}")
+            cleanup()
+        }
+    }
+
+    private fun yuv420ToNv21(image: Image): ByteArray {
+        val width = image.width
+        val height = image.height
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        val uvRowStride = uPlane.rowStride
+        val uvPixelStride = uPlane.pixelStride
+
+        val nv21 = ByteArray(width * height * 3 / 2)
+        var pos = 0
+
+        if (yPixelStride == 1 && yRowStride == width && yBuf.remaining() >= width * height) {
+            yBuf.get(nv21, 0, width * height)
+            pos = width * height
+        } else {
+            val rowData = ByteArray(yRowStride)
+            for (row in 0 until height) {
+                yBuf.position(row * yRowStride)
+                val len = minOf(yRowStride, yBuf.remaining())
+                yBuf.get(rowData, 0, len)
+                if (yPixelStride == 1) {
+                    System.arraycopy(rowData, 0, nv21, pos, minOf(width, len))
+                } else {
+                    for (col in 0 until width) {
+                        val idx = col * yPixelStride
+                        if (idx < len) nv21[pos + col] = rowData[idx]
+                    }
+                }
+                pos += width
+            }
+        }
+
+        val chromaHeight = height / 2
+        val chromaWidth = width / 2
+        val uRowData = ByteArray(uvRowStride)
+        val vRowData = ByteArray(uvRowStride)
+
+        for (row in 0 until chromaHeight) {
+            val rowOffset = row * uvRowStride
+            if (rowOffset >= uBuf.limit() || rowOffset >= vBuf.limit()) break
+            uBuf.position(rowOffset)
+            vBuf.position(rowOffset)
+            val uLen = minOf(uvRowStride, uBuf.remaining())
+            val vLen = minOf(uvRowStride, vBuf.remaining())
+            uBuf.get(uRowData, 0, uLen)
+            vBuf.get(vRowData, 0, vLen)
+
+            for (col in 0 until chromaWidth) {
+                val idx = col * uvPixelStride
+                nv21[pos++] = if (idx < vLen) vRowData[idx] else 0
+                nv21[pos++] = if (idx < uLen) uRowData[idx] else 0
+            }
+        }
+        return nv21
+    }
+
+    private fun yuvToRotatedJpeg(image: Image, sensorOrient: Int, mirror: Boolean, quality: Int): ByteArray? {
+        val nv21 = yuv420ToNv21(image)
+
+        val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+        val rawOut = ByteArrayOutputStream()
+        yuv.compressToJpeg(Rect(0, 0, image.width, image.height), quality, rawOut)
+        val rawBytes = rawOut.toByteArray()
+
+        val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+        val rotated = rotateBitmap(bmp, sensorOrient, mirror)
+        val out = ByteArrayOutputStream()
+        rotated.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        rotated.recycle()
+        return out.toByteArray()
+    }
+
+    private fun rotateBitmap(bmp: Bitmap, degrees: Int, mirror: Boolean): Bitmap {
+        if (degrees == 0 && !mirror) return bmp
+        val m = Matrix().apply {
+            if (degrees != 0) postRotate(degrees.toFloat())
+            if (mirror) postScale(-1f, 1f)
+        }
+        val res = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (res !== bmp) bmp.recycle()
+        return res
+    }
+}
