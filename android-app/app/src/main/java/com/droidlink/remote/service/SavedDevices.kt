@@ -1,0 +1,103 @@
+package com.droidlink.remote.service
+
+import android.content.Context
+import com.droidlink.remote.security.PinGenerator
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class SavedDevice(val name: String, val pin: String)
+
+object SavedDevices {
+    private const val PREFS = "droidlink"
+    private const val KEY_DEVICES = "saved_devices"
+    private const val KEY_TARGET_PIN = "target_pin"
+    private const val KEY_APP_LOCK = "app_lock_pin"
+    private const val KEY_CALL_PROTECT = "call_protect"
+    private const val KEY_ROLE = "saved_role"
+    private const val KEY_AUTO_CONNECT = "auto_connect_target"
+
+    fun getSavedRole(ctx: Context): String =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_ROLE, "controller") ?: "controller"
+
+    fun setSavedRole(ctx: Context, role: String) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_ROLE, role).apply()
+    }
+
+    fun isAutoConnectEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CONNECT, true)
+
+    fun setAutoConnectEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO_CONNECT, enabled).apply()
+    }
+
+    fun isCallProtectEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CALL_PROTECT, true)
+
+    fun setCallProtectEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CALL_PROTECT, enabled).apply()
+    }
+
+    fun getAppLockPin(ctx: Context): String? =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_APP_LOCK, null)?.takeIf { it.length >= 4 }
+
+    fun setAppLockPin(ctx: Context, pin: String?) {
+        val editor = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        if (pin.isNullOrBlank()) editor.remove(KEY_APP_LOCK) else editor.putString(KEY_APP_LOCK, pin.trim())
+        editor.apply()
+    }
+
+    fun getOrCreateTargetPin(ctx: Context): String {
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_TARGET_PIN, null)?.trim()
+        if (!existing.isNullOrEmpty() && existing.length >= 8) return existing
+        val created = PinGenerator.generateComplexPin()
+        prefs.edit().putString(KEY_TARGET_PIN, created).apply()
+        return created
+    }
+
+    fun regenerateTargetPin(ctx: Context): String {
+        val created = PinGenerator.generateComplexPin()
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_TARGET_PIN, created).apply()
+        return created
+    }
+
+    fun list(ctx: Context): List<SavedDevice> {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_DEVICES, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("name").trim()
+                    val pin = o.optString("pin").trim()
+                    if (name.isNotEmpty() && pin.length >= 8) add(SavedDevice(name, pin))
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun save(ctx: Context, name: String, pin: String): List<SavedDevice> {
+        val cleanName = name.trim().ifEmpty { "Cihaz" }
+        val cleanPin = pin.trim()
+        val updated = list(ctx).filterNot { it.pin == cleanPin }.toMutableList()
+        updated.add(0, SavedDevice(cleanName, cleanPin))
+        persist(ctx, updated.take(20))
+        return list(ctx)
+    }
+
+    fun remove(ctx: Context, pin: String): List<SavedDevice> {
+        val updated = list(ctx).filterNot { it.pin == pin }
+        persist(ctx, updated)
+        return list(ctx)
+    }
+
+    private fun persist(ctx: Context, items: List<SavedDevice>) {
+        val arr = JSONArray()
+        items.forEach { d ->
+            arr.put(JSONObject().put("name", d.name).put("pin", d.pin))
+        }
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_DEVICES, arr.toString()).apply()
+    }
+}
