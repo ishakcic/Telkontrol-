@@ -1,0 +1,1342 @@
+package com.droidlink.remote.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color as AndroidColor
+import android.hardware.biometrics.BiometricPrompt
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.util.Base64
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import com.droidlink.remote.network.AppUpdater
+import com.droidlink.remote.network.SignalingClient
+import com.droidlink.remote.service.CallGuard
+import com.droidlink.remote.service.CameraCaptureHelper
+import com.droidlink.remote.service.CameraStreamService
+import com.droidlink.remote.service.FileSaver
+import com.droidlink.remote.service.NotificationMirrorService
+import com.droidlink.remote.service.RemoteControlAccessibilityService
+import com.droidlink.remote.service.SavedDevices
+import com.droidlink.remote.service.ScreenCaptureService
+import com.droidlink.remote.service.SharedFolder
+import com.droidlink.remote.service.TargetCommandHelper
+import com.droidlink.remote.service.TargetConnectionService
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+
+object SessionHolder {
+    @Volatile var signalingClient: SignalingClient? = null
+    @Volatile var activeRole: String = "controller"
+    @Volatile var targetPeerConnected: Boolean = false
+    @Volatile var sessionApproved: Boolean = false
+    @Volatile var lastPeerSeenAt: Long = 0L
+    @Volatile var uiMessageHandler: ((JSONObject) -> Unit)? = null
+    @Volatile var uiStatusHandler: ((String) -> Unit)? = null
+    @Volatile var uiConnectionLostHandler: (() -> Unit)? = null
+}
+
+class MainActivity : ComponentActivity(), Actions {
+
+    private val ui = UiState()
+    private var activeRingtone: Ringtone? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newCachedThreadPool()
+    private val decodeExecutor = Executors.newSingleThreadExecutor()
+    private var tick = 0
+
+    private val projectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            ScreenCaptureService.projectionResultCode = result.resultCode
+            ScreenCaptureService.projectionData = result.data
+            ScreenCaptureService.signalingClient = SessionHolder.signalingClient
+            ScreenCaptureService.onStatus = { st -> runOnUiThread { ui.status = st } }
+            ScreenCaptureService.onStopped = { runOnUiThread { ui.sharing = false } }
+            try {
+                ContextCompat.startForegroundService(
+                    this@MainActivity,
+                    Intent(this@MainActivity, ScreenCaptureService::class.java)
+                )
+                ui.sharing = true
+            } catch (e: Exception) {
+                ui.sharing = false
+                ui.status = "Ekran servisi başlatılamadı: ${e.message}"
+            }
+        } else {
+            ui.status = "Ekran paylaşımı izni reddedildi"
+        }
+    }
+
+    private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
+        val scanned = result.contents?.filter { !it.isWhitespace() }
+        if (!scanned.isNullOrEmpty()) {
+            if (Regex("^[A-Za-z0-9-]{8,40}$").matches(scanned)) {
+                ui.pinInput = scanned
+                connectController(scanned)
+            } else {
+                ui.status = "Geçersiz QR kodu (güvenlik kodu formatı değil)"
+            }
+        } else {
+            ui.status = "QR tarama iptal edildi"
+        }
+    }
+
+    private val folderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            SharedFolder.save(this@MainActivity, uri)
+            ui.folderName = SharedFolder.folderName(uri)
+            ui.status = "Paylaşılan klasör: ${ui.folderName}"
+        }
+    }
+
+    private val pushFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            sendFileToTarget(uri)
+        }
+    }
+
+    private var pendingCameraForQr = false
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        ui.cameraGranted = granted
+        if (granted && pendingCameraForQr) {
+            pendingCameraForQr = false
+            launchQrScanner()
+        } else if (!granted) {
+            pendingCameraForQr = false
+            ui.status = "Kamera izni verilmedi"
+        }
+    }
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        launchMediaProjectionPrompt()
+    }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            tick++
+            val now = System.currentTimeMillis()
+            ui.fps = ui.frameCounter
+            ui.frameCounter = 0
+            ui.a11yOn = RemoteControlAccessibilityService.instance != null
+            ui.notifAccessOn = NotificationMirrorService.connected
+
+            if (ui.role == "controller" && SessionHolder.signalingClient != null) {
+                if (tick % 2 == 0) {
+                    send("PING", 0) {
+                        put("ts", System.currentTimeMillis())
+                        ui.latencyMs?.let { put("lastLatencyMs", it) }
+                    }
+                }
+                if (!ui.peerConnected && tick % 4 == 0 && SessionHolder.signalingClient?.isConnected() == true) {
+                    send("peer-joined", 1) { put("role", "controller") }
+                }
+                if (ui.peerConnected && ui.lastPongAt > 0L && now - ui.lastPongAt > 9000L) {
+                    ui.peerConnected = false
+                    ui.latencyMs = null
+                    ui.camStreaming = false
+                    ui.status = "Karşı cihaz yanıt vermiyor"
+                }
+            } else if (ui.role == "target" && ui.peerConnected && ui.lastPeerSeenAt > 0L && now - ui.lastPeerSeenAt > 9000L) {
+                ui.peerConnected = false
+                SessionHolder.targetPeerConnected = false
+                SessionHolder.sessionApproved = false
+                ui.status = "Bağlı · Karşı cihaz bekleniyor"
+            }
+
+            if (ui.latencyMs != null && ui.lastPongAt > 0L && now - ui.lastPongAt > 7000L) {
+                ui.latencyMs = null
+            }
+
+            val inCall = CallGuard.isInCall(this@MainActivity)
+            val protectActive = ui.callProtectEnabled && inCall
+            ui.callProtected = protectActive
+            ScreenCaptureService.callProtected = protectActive
+
+            if (ui.role == "target" && inCall && CameraCaptureHelper.isStreaming()) {
+                try { stopService(Intent(this@MainActivity, CameraStreamService::class.java)) } catch (_: Exception) {}
+                ui.status = "Görüşme algılandı · canlı kamera otomatik durduruldu"
+                send("CAMERA_BLOCKED") { put("reason", "Hedef cihazda görüntülü/sesli görüşme başladı — kamera durduruldu") }
+            }
+
+            if (ui.role == "target" && ui.peerConnected && tick % 5 == 0) {
+                send("TELEMETRY", 0) { put("callProtected", protectActive) }
+            }
+
+            val fallbackDue = !protectActive || (tick % 3 == 0)
+            if (ui.role == "target" && ui.peerConnected && !ui.sharing && fallbackDue &&
+                SessionHolder.signalingClient != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            ) {
+                RemoteControlAccessibilityService.instance?.captureFallbackFrame { b64 ->
+                    SessionHolder.signalingClient?.sendSignal(JSONObject().apply {
+                        put("type", "SCREEN_FRAME")
+                        put("mode", "FALLBACK")
+                        put("data", b64)
+                    }, 0)
+                }
+            }
+
+            val lastDownloadActivity = maxOf(ui.downloadRequestedAt, ui.lastChunkAt)
+            if (ui.downloading != null && now - lastDownloadActivity > 15000L) {
+                ui.downloading = null
+                ui.incoming = null
+                ui.status = "Dosya isteği zaman aşımına uğradı"
+            }
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = AndroidColor.parseColor("#07060F")
+        window.navigationBarColor = AndroidColor.parseColor("#07060F")
+
+        ui.folderName = SharedFolder.saved(this)?.let { SharedFolder.folderName(it) }
+        ui.pin = SavedDevices.getOrCreateTargetPin(this)
+        ui.savedDevices = SavedDevices.list(this)
+        ui.appLockPin = SavedDevices.getAppLockPin(this)
+        ui.biometricEnabled = SavedDevices.isBiometricEnabled(this)
+        ui.appLocked = ui.appLockPin != null || ui.biometricEnabled
+        ui.role = SavedDevices.getSavedRole(this)
+        ui.autoConnect = SavedDevices.isAutoConnectEnabled(this)
+        ui.sessionApprovalRequired = SavedDevices.isSessionApprovalRequired(this)
+        ui.wallpaperId = SavedDevices.getWallpaperId(this)
+        ui.accentId = SavedDevices.getAccentId(this)
+        ui.callProtectEnabled = SavedDevices.isCallProtectEnabled(this)
+
+        refreshPermissions()
+        attachUiCallbacks()
+
+        if (SessionHolder.signalingClient != null && SessionHolder.activeRole == ui.role) {
+            ui.roomActive = true
+            ui.peerConnected = SessionHolder.targetPeerConnected
+            ui.lastPeerSeenAt = SessionHolder.lastPeerSeenAt
+            ui.sharing = ScreenCaptureService.isRunning
+            ui.status = if (ui.peerConnected) "Karşı cihaz bağlandı · şifreli kanal aktif" else "Bağlı · Karşı cihaz bekleniyor"
+        } else if (ui.role == "target" && ui.autoConnect) {
+            startTarget()
+        }
+
+        RemoteControlAccessibilityService.onReady = {
+            if (SavedDevices.getSavedRole(this) == "target" && SavedDevices.isAutoConnectEnabled(this) && SessionHolder.signalingClient == null) {
+                runOnUiThread { startTarget() }
+            }
+        }
+
+        checkForUpdates(manual = false)
+        mainHandler.post(ticker)
+
+        setContent {
+            DroidTheme(accentColor(ui.accentId)) {
+                Surface(modifier = Modifier.fillMaxSize(), color = Pal.Bg) {
+                    AppRoot(ui, this@MainActivity)
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermissions()
+    }
+
+    private fun refreshPermissions() {
+        ui.a11yOn = RemoteControlAccessibilityService.instance != null
+        ui.cameraGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        ui.batteryOptIgnored = (getSystemService(POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
+        ui.notifAccessOn = NotificationMirrorService.connected
+        ui.allFilesAccess = SharedFolder.hasAllFilesAccess()
+    }
+
+    private fun attachUiCallbacks() {
+        SessionHolder.uiMessageHandler = { msg -> runOnUiThread { process(msg) } }
+        SessionHolder.uiStatusHandler = { st -> runOnUiThread { ui.status = st } }
+        SessionHolder.uiConnectionLostHandler = {
+            runOnUiThread {
+                ui.peerConnected = false
+                ui.latencyMs = null
+                ui.camStreaming = false
+                SessionHolder.targetPeerConnected = false
+                SessionHolder.sessionApproved = false
+            }
+        }
+        ScreenCaptureService.onStatus = { st -> runOnUiThread { ui.status = st } }
+        ScreenCaptureService.onStopped = { runOnUiThread { ui.sharing = false } }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        mainHandler.removeCallbacks(ticker)
+        SessionHolder.uiMessageHandler = null
+        SessionHolder.uiStatusHandler = null
+        SessionHolder.uiConnectionLostHandler = null
+        worker.shutdownNow()
+        decodeExecutor.shutdownNow()
+    }
+
+    // ------------------------------------------------------------------ Actions
+
+    override fun send(type: String, qos: Int, build: JSONObject.() -> Unit) {
+        val payload = JSONObject()
+        payload.put("type", type)
+        payload.build()
+        SessionHolder.signalingClient?.sendSignal(payload, qos)
+    }
+
+    override fun startTarget() {
+        SavedDevices.setSavedRole(this, "target")
+        try {
+            ContextCompat.startForegroundService(this, Intent(this, TargetConnectionService::class.java))
+        } catch (_: Exception) {
+        }
+        synchronized(SessionHolder) {
+            if (SessionHolder.signalingClient == null || SessionHolder.activeRole != "target") {
+                connectToRoom(ui.pin, "target")
+            } else {
+                attachUiCallbacks()
+                ui.roomActive = true
+            }
+        }
+    }
+
+    override fun connectController(pin: String) = connectToRoom(pin, "controller")
+
+    override fun scanQr() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchQrScanner()
+        } else {
+            pendingCameraForQr = true
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchQrScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Hedef telefondaki QR kodu okutun")
+            setBeepEnabled(true)
+            setOrientationLocked(false)
+        }
+        qrLauncher.launch(options)
+    }
+
+    override fun requestCameraPermission() {
+        pendingCameraForQr = false
+        cameraPermLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    override fun disconnect() {
+        try { stopService(Intent(this, TargetConnectionService::class.java)) } catch (_: Exception) {}
+        synchronized(SessionHolder) {
+            SessionHolder.signalingClient?.disconnect(sendBye = true)
+            SessionHolder.signalingClient = null
+            SessionHolder.targetPeerConnected = false
+            SessionHolder.sessionApproved = false
+            SessionHolder.lastPeerSeenAt = 0L
+        }
+        ScreenCaptureService.signalingClient = null
+        stopScreenShare()
+        CameraCaptureHelper.stopLiveStream()
+        ui.roomActive = false
+        ui.resetSession(clearHistory = true)
+        ui.status = "Bağlantı kesildi"
+    }
+
+    override fun requestScreenShare() {
+        if (ui.role == "target" && SessionHolder.signalingClient == null) {
+            connectToRoom(ui.pin, "target")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            launchMediaProjectionPrompt()
+        }
+    }
+
+    private fun launchMediaProjectionPrompt() {
+        try {
+            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        } catch (e: Exception) {
+            ui.status = "Ekran paylaşımı açılamadı: ${e.message}"
+        }
+    }
+
+    override fun stopScreenShare() {
+        try {
+            stopService(Intent(this, ScreenCaptureService::class.java))
+        } catch (_: Exception) {
+        }
+        ui.sharing = false
+    }
+
+    override fun requestBatteryOptimizationExemption() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            )
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun startCamStream(front: Boolean) {
+        ui.camFront = front
+        ui.camStreaming = true
+        send("CAMERA_STREAM_START") { put("lens", if (front) "FRONT" else "BACK") }
+    }
+
+    override fun stopCamStream() {
+        ui.camStreaming = false
+        send("CAMERA_STREAM_STOP")
+    }
+
+    override fun openNotificationAccess() {
+        try {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun requestAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                )
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    override fun saveAppLock(pin: String?) {
+        SavedDevices.setAppLockPin(this, pin)
+        ui.appLockPin = SavedDevices.getAppLockPin(this)
+        ui.status = if (ui.appLockPin != null) "Uygulama giriş kilidi etkin" else "Uygulama giriş kilidi kaldırıldı"
+    }
+
+    override fun setBiometric(enabled: Boolean) {
+        SavedDevices.setBiometricEnabled(this, enabled)
+        ui.biometricEnabled = enabled
+        ui.status = if (enabled) "Biyometrik kilit etkin" else "Biyometrik kilit kapatıldı"
+    }
+
+    override fun unlockWithBiometric() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        try {
+            val prompt = BiometricPrompt.Builder(this)
+                .setTitle("DriodGPP Kilidi")
+                .setSubtitle("Devam etmek için kimliğinizi doğrulayın")
+                .setNegativeButton("İptal", mainExecutor) { _, _ -> }
+                .build()
+            prompt.authenticate(
+                CancellationSignal(),
+                mainExecutor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                        runOnUiThread { ui.appLocked = false }
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            ui.status = "Biyometrik doğrulama kullanılamıyor: ${e.message}"
+        }
+    }
+
+    override fun setSessionApproval(required: Boolean) {
+        SavedDevices.setSessionApprovalRequired(this, required)
+        ui.sessionApprovalRequired = required
+        ui.status = if (required) "Bağlantı onay diyaloğu açıldı" else "Bağlantı onay diyaloğu kapatıldı"
+    }
+
+    override fun approvePendingPeer(approved: Boolean) {
+        ui.pendingPeerApproval = false
+        if (approved) {
+            SessionHolder.sessionApproved = true
+            ui.peerConnected = true
+            ui.lastPeerSeenAt = System.currentTimeMillis()
+            SessionHolder.targetPeerConnected = true
+            SessionHolder.lastPeerSeenAt = ui.lastPeerSeenAt
+            ui.status = "Karşı cihaz onaylandı · şifreli kanal aktif"
+            send("peer-ack")
+            if (ui.sharing) ScreenCaptureService.resendLastFrame() else triggerFallbackOnce()
+        } else {
+            SessionHolder.sessionApproved = false
+            SessionHolder.targetPeerConnected = false
+            ui.peerConnected = false
+            send("SESSION_REJECTED")
+            ui.status = "Bağlantı isteği reddedildi"
+        }
+    }
+
+    override fun switchRole(newRole: String) {
+        disconnect()
+        ui.role = newRole
+        SavedDevices.setSavedRole(this, newRole)
+        if (newRole == "target" && ui.autoConnect) {
+            startTarget()
+        }
+    }
+
+    override fun setWallpaper(id: Int) {
+        SavedDevices.setWallpaperId(this, id)
+        ui.wallpaperId = id
+    }
+
+    override fun setAccent(id: Int) {
+        SavedDevices.setAccentId(this, id)
+        ui.accentId = id
+    }
+
+    override fun setAutoConnect(enabled: Boolean) {
+        SavedDevices.setAutoConnectEnabled(this, enabled)
+        ui.autoConnect = enabled
+        ui.status = if (enabled) "Hedef otomatik bağlantı açıldı" else "Hedef otomatik bağlantı kapatıldı"
+        if (enabled && ui.role == "target" && SessionHolder.signalingClient == null) {
+            startTarget()
+        }
+    }
+
+    override fun setCallProtect(enabled: Boolean) {
+        SavedDevices.setCallProtectEnabled(this, enabled)
+        ui.callProtectEnabled = enabled
+        ui.status = if (enabled) "Otomatik arama koruma modu açıldı" else "Otomatik arama koruma modu kapatıldı"
+    }
+
+    override fun checkForUpdates(manual: Boolean) {
+        ui.updateChecking = true
+        worker.execute {
+            val found = AppUpdater.checkForUpdate(ui.appVersion)
+            runOnUiThread {
+                ui.updateChecking = false
+                ui.updateInfo = found
+                if (manual) {
+                    ui.status = if (found != null) "Yeni sürüm bulundu: v${found.version}" else "Uygulama güncel (v${ui.appVersion})"
+                }
+            }
+        }
+    }
+
+    override fun installUpdate() {
+        val upd = ui.updateInfo ?: return
+        ui.updateProgress = 0
+        worker.execute {
+            AppUpdater.downloadAndInstall(
+                ctx = this,
+                downloadUrl = upd.downloadUrl,
+                onProgress = { pct -> runOnUiThread { ui.updateProgress = pct } },
+                onReady = { runOnUiThread { ui.updateProgress = null } },
+                onError = { err ->
+                    runOnUiThread {
+                        ui.updateProgress = null
+                        ui.status = err
+                    }
+                }
+            )
+        }
+    }
+
+    override fun openAccessibility() {
+        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+
+    override fun openAppSettings() {
+        startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", packageName, null)
+            }
+        )
+    }
+
+    override fun stopRing() {
+        try {
+            activeRingtone?.stop()
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun setQuality(profile: String) {
+        ui.quality = profile
+        send("QUALITY_SET") { put("profile", profile) }
+    }
+
+    override fun download(file: RemoteFile) {
+        ui.incoming = null
+        ui.downloading = file.name
+        ui.downloadRequestedAt = System.currentTimeMillis()
+        ui.lastChunkAt = ui.downloadRequestedAt
+        send("FILE_GET_REQ") { put("name", file.name) }
+    }
+
+    override fun pushFile() {
+        pushFileLauncher.launch(arrayOf("*/*"))
+    }
+
+    override fun pickFolder() {
+        folderLauncher.launch(null)
+    }
+
+    override fun saveDevice(name: String, pin: String) {
+        ui.savedDevices = SavedDevices.save(this, name, pin)
+        ui.status = "Cihaz kaydedildi"
+    }
+
+    override fun removeDevice(pin: String) {
+        ui.savedDevices = SavedDevices.remove(this, pin)
+    }
+
+    override fun regeneratePin() {
+        ui.pin = SavedDevices.regenerateTargetPin(this)
+    }
+
+    override fun saveCurrentFrame() {
+        val bmp = ui.frame ?: return
+        worker.execute {
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+            val saved = FileSaver.save(this, "DriodGPP_$stamp.png", out.toByteArray())
+            runOnUiThread {
+                ui.status = if (saved != null) "Ekran görüntüsü kaydedildi: $saved" else "Ekran görüntüsü kaydedilemedi"
+            }
+        }
+    }
+
+    override fun toggleTorch() {
+        send("TORCH_SET") { put("on", !ui.torchOn) }
+    }
+
+    override fun requestRemoteClipboard() {
+        send("CLIPBOARD_GET_REQ")
+    }
+
+    override fun requestAppList() {
+        ui.status = "Hedef uygulamalar alınıyor..."
+        send("APP_LIST_REQ")
+    }
+
+    override fun launchRemoteApp(pkg: String) {
+        send("APP_LAUNCH_REQ") { put("pkg", pkg) }
+    }
+
+    // ------------------------------------------------------------------ Bağlantı
+
+    private fun connectToRoom(pin: String, role: String) {
+        val clean = pin.filter { !it.isWhitespace() }
+        if (clean.length < 8) {
+            ui.status = "Geçersiz güvenlik kodu"
+            return
+        }
+        synchronized(SessionHolder) {
+            SessionHolder.signalingClient?.disconnect(sendBye = false)
+            SessionHolder.targetPeerConnected = false
+            SessionHolder.sessionApproved = false
+            SessionHolder.lastPeerSeenAt = 0L
+            ui.resetSession(clearHistory = true)
+
+            attachUiCallbacks()
+            val client = SignalingClient(
+                onMessage = { msg -> SessionHolder.uiMessageHandler?.invoke(msg) },
+                onStatusChange = { st -> SessionHolder.uiStatusHandler?.invoke(st) },
+                onConnectionLost = { SessionHolder.uiConnectionLostHandler?.invoke() }
+            )
+            ui.roomActive = true
+            SessionHolder.activeRole = role
+            SessionHolder.signalingClient = client
+            ScreenCaptureService.signalingClient = client
+            client.connect(clean, role)
+        }
+    }
+
+    // ------------------------------------------------------------------ Gelen mesajlar
+
+    private fun process(msg: JSONObject) {
+        val isController = ui.role == "controller"
+        val isTarget = !isController
+        val type = msg.optString("type")
+
+        if (isTarget && ui.sessionApprovalRequired && !SessionHolder.sessionApproved &&
+            type !in setOf("peer-joined", "peer-ack", "peer-bye", "PING", "PONG")
+        ) {
+            send("SESSION_PENDING") { put("reason", "Hedef cihazda oturum onayı bekleniyor") }
+            return
+        }
+
+        when (type) {
+            "peer-joined" -> {
+                if (isTarget && ui.sessionApprovalRequired && !SessionHolder.sessionApproved) {
+                    ui.pendingPeerApproval = true
+                    ui.status = "Bağlantı onayı bekleniyor"
+                    send("SESSION_PENDING") { put("reason", "Hedef cihazda bağlantı onayı bekleniyor") }
+                    return
+                }
+                ui.peerConnected = true
+                ui.lastPeerSeenAt = System.currentTimeMillis()
+                SessionHolder.targetPeerConnected = true
+                SessionHolder.lastPeerSeenAt = ui.lastPeerSeenAt
+                ui.status = "Karşı cihaz bağlandı · şifreli kanal aktif"
+                send("peer-ack")
+                if (isTarget) {
+                    if (ui.sharing) ScreenCaptureService.resendLastFrame()
+                    else triggerFallbackOnce()
+                }
+            }
+            "peer-ack" -> {
+                ui.peerConnected = true
+                ui.lastPeerSeenAt = System.currentTimeMillis()
+                SessionHolder.targetPeerConnected = true
+                SessionHolder.lastPeerSeenAt = ui.lastPeerSeenAt
+                ui.status = "Karşı cihaz bağlandı · şifreli kanal aktif"
+                if (isTarget) {
+                    if (ui.sharing) ScreenCaptureService.resendLastFrame()
+                    else triggerFallbackOnce()
+                }
+            }
+            "SESSION_PENDING" -> {
+                if (isController) {
+                    ui.status = msg.optString("reason", "Hedef cihazda onay bekleniyor")
+                }
+            }
+            "SESSION_REJECTED" -> {
+                if (isController) {
+                    disconnect()
+                    ui.status = "Bağlantı hedef cihaz tarafından reddedildi"
+                }
+            }
+            "peer-bye" -> {
+                SessionHolder.targetPeerConnected = false
+                SessionHolder.sessionApproved = false
+                ui.resetSession(clearHistory = false)
+                ui.status = "Karşı cihaz bağlantıyı kesti"
+            }
+            "PING" -> {
+                if (isTarget && ui.sessionApprovalRequired && !SessionHolder.sessionApproved) return
+                val ts = msg.optLong("ts")
+                val wasConnected = ui.peerConnected
+                ui.peerConnected = true
+                ui.lastPeerSeenAt = System.currentTimeMillis()
+                SessionHolder.targetPeerConnected = true
+                SessionHolder.lastPeerSeenAt = ui.lastPeerSeenAt
+                if (isTarget) {
+                    ScreenCaptureService.currentLatencyMs = msg.optInt("lastLatencyMs", -1).takeIf { it >= 0 }
+                }
+                send("PONG", 0) { put("ts", ts) }
+                if (!wasConnected && isTarget) {
+                    ui.status = "Karşı cihaz bağlandı · şifreli kanal aktif"
+                    send("peer-ack")
+                    if (ui.sharing) ScreenCaptureService.resendLastFrame()
+                    else triggerFallbackOnce()
+                }
+            }
+            "PONG" -> {
+                val wasConnected = ui.peerConnected
+                ui.peerConnected = true
+                ui.lastPongAt = System.currentTimeMillis()
+                ui.latencyMs = (ui.lastPongAt - msg.optLong("ts")).toInt().coerceAtLeast(0)
+                if (!wasConnected && isController) {
+                    ui.status = "Karşı cihaz bağlandı · şifreli kanal aktif"
+                }
+            }
+            "SCREEN_FRAME" -> {
+                if (isController) {
+                    val b64 = msg.optString("data")
+                    val mode = msg.optString("mode", "LIVE")
+                    if (b64.isNotEmpty() && !decodeExecutor.isShutdown) {
+                        decodeExecutor.execute {
+                            try {
+                                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                if (bmp != null) {
+                                    runOnUiThread {
+                                        ui.frame = bmp
+                                        ui.frameCounter++
+                                        ui.streamMode = mode
+                                    }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            }
+            "CAMERA_PHOTO" -> {
+                if (isController) {
+                    val b64 = msg.optString("data")
+                    if (b64.isNotEmpty() && !decodeExecutor.isShutdown) {
+                        decodeExecutor.execute {
+                            try {
+                                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                if (bmp != null) {
+                                    runOnUiThread {
+                                        ui.camPhoto = bmp
+                                        ui.status = "Kamera fotoğrafı alındı"
+                                    }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            }
+            "TELEMETRY" -> {
+                if (isController) {
+                    ui.battery = msg.optInt("battery", -1).takeIf { it >= 0 }
+                    ui.charging = msg.optBoolean("charging", false)
+                    val tc = msg.optDouble("tempC", -1.0)
+                    if (tc > 0) ui.tempC = tc.toFloat()
+                    val rf = msg.optLong("ramFreeMb", -1L)
+                    if (rf >= 0) ui.ramFreeMb = rf
+                    val sg = msg.optDouble("storageFreeGb", -1.0)
+                    if (sg >= 0) ui.storageFreeGb = sg.toFloat()
+                    val nt = msg.optString("netType")
+                    if (nt.isNotEmpty()) ui.netType = nt
+                    if (msg.has("callProtected")) ui.callProtected = msg.optBoolean("callProtected", false)
+                }
+            }
+            "NOTIF_PUSH" -> {
+                if (isController) {
+                    val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                    ui.notifications.add(0, MirroredNotif(
+                        app = msg.optString("app", "Uygulama"),
+                        title = msg.optString("title", ""),
+                        text = msg.optString("text", ""),
+                        time = time
+                    ))
+                    if (ui.notifications.size > 30) ui.notifications.removeAt(ui.notifications.lastIndex)
+                }
+            }
+            "TOUCH_TAP" -> {
+                if (isTarget) {
+                    val acc = RemoteControlAccessibilityService.instance
+                    if (acc != null) {
+                        val dur = msg.optLong("durationMs", 60L)
+                        acc.performTap(
+                            msg.optDouble("xRatio", 0.5).toFloat(),
+                            msg.optDouble("yRatio", 0.5).toFloat(),
+                            dur
+                        )
+                    } else {
+                        ui.status = "Dokunma geldi ama Erişilebilirlik kapalı"
+                    }
+                }
+            }
+            "TOUCH_SWIPE" -> {
+                if (isTarget) {
+                    RemoteControlAccessibilityService.instance?.performSwipe(
+                        msg.optDouble("x1", 0.5).toFloat(),
+                        msg.optDouble("y1", 0.7).toFloat(),
+                        msg.optDouble("x2", 0.5).toFloat(),
+                        msg.optDouble("y2", 0.3).toFloat()
+                    )
+                }
+            }
+            "SYSTEM_ACTION" -> {
+                if (isTarget) {
+                    RemoteControlAccessibilityService.instance?.executeSystemAction(msg.optString("action"))
+                }
+            }
+            "TYPE_TEXT" -> {
+                if (isTarget) {
+                    val ok = RemoteControlAccessibilityService.instance?.typeText(msg.optString("text")) ?: false
+                    send("TYPE_RES") { put("ok", ok) }
+                }
+            }
+            "TYPE_KEY" -> {
+                if (isTarget) {
+                    val acc = RemoteControlAccessibilityService.instance
+                    val ok = when (msg.optString("key")) {
+                        "DEL" -> acc?.deleteLast() ?: false
+                        "ENTER" -> acc?.pressEnter() ?: false
+                        else -> false
+                    }
+                    send("TYPE_RES") { put("ok", ok) }
+                }
+            }
+            "TYPE_RES" -> {
+                if (isController && !msg.optBoolean("ok", false)) {
+                    ui.status = "Hedefte yazılabilir bir alan odakta değil (parola alanları desteklenmez)"
+                }
+            }
+            "CLIPBOARD_SET" -> {
+                if (isTarget) {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("DroidLink", msg.optString("text")))
+                    ui.status = "Pano güncellendi"
+                }
+            }
+            "CLIPBOARD_GET_REQ" -> {
+                if (isTarget) {
+                    try {
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                        val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                        send("CLIPBOARD_RES") { put("text", txt.take(4000)) }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            "CLIPBOARD_RES" -> {
+                if (isController) {
+                    val txt = msg.optString("text")
+                    ui.remoteClipboard = txt
+                    ui.status = if (txt.isEmpty()) "Hedef pano boş" else "Hedef pano alındı"
+                }
+            }
+            "AUDIO_ACTION" -> {
+                if (isTarget) {
+                    TargetCommandHelper.adjustAudio(this, msg.optString("action"))
+                }
+            }
+            "TORCH_SET" -> {
+                if (isTarget) {
+                    val on = msg.optBoolean("on", false)
+                    val ok = CameraCaptureHelper.setTorch(this, on)
+                    send("TORCH_RES") { put("on", CameraCaptureHelper.torchOn); put("ok", ok) }
+                }
+            }
+            "TORCH_RES" -> {
+                if (isController) {
+                    ui.torchOn = msg.optBoolean("on", false)
+                    ui.status = if (!msg.optBoolean("ok", false)) "Fener desteklenmiyor" else if (ui.torchOn) "Hedef fener açıldı" else "Hedef fener kapatıldı"
+                }
+            }
+            "APP_LIST_REQ" -> {
+                if (isTarget) {
+                    worker.execute {
+                        val arr = TargetCommandHelper.listInstalledApps(this)
+                        SessionHolder.signalingClient?.sendSignal(JSONObject().apply {
+                            put("type", "APP_LIST_RES")
+                            put("apps", arr)
+                        }, 1)
+                    }
+                }
+            }
+            "APP_LIST_RES" -> {
+                if (isController) {
+                    val arr = msg.optJSONArray("apps")
+                    val list = mutableListOf<RemoteApp>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            list.add(RemoteApp(o.optString("label"), o.optString("pkg")))
+                        }
+                    }
+                    ui.apps = list
+                    ui.status = "${list.size} uygulama listelendi"
+                }
+            }
+            "APP_LAUNCH_REQ" -> {
+                if (isTarget) {
+                    val pkg = msg.optString("pkg")
+                    val ok = TargetCommandHelper.launchApp(this, pkg)
+                    send("APP_LAUNCH_RES") { put("ok", ok); put("pkg", pkg) }
+                }
+            }
+            "APP_LAUNCH_RES" -> {
+                if (isController) {
+                    ui.status = if (msg.optBoolean("ok", false)) "Uygulama açıldı" else "Uygulama açılamadı"
+                }
+            }
+            "SCREEN_SHARE_START_REQ" -> {
+                if (isTarget) {
+                    if (!ui.sharing) {
+                        requestScreenShare()
+                    } else {
+                        ScreenCaptureService.resendLastFrame()
+                    }
+                }
+            }
+            "QUALITY_SET" -> {
+                if (isTarget) {
+                    val prof = msg.optString("profile", "AUTO")
+                    ScreenCaptureService.qualityProfile = prof
+                    ui.status = "Yayın kalitesi: $prof"
+                }
+            }
+            "CAMERA_STREAM_START" -> {
+                if (isTarget) {
+                    if (CallGuard.isInCall(this)) {
+                        ui.status = "Görüşme aktif olduğu için canlı kamera açılmadı"
+                        send("CAMERA_BLOCKED") { put("reason", "Hedef cihazda görüntülü/sesli görüşme aktif — kamera açılmadı") }
+                    } else {
+                        val useFront = msg.optString("lens", "BACK") == "FRONT"
+                        CameraStreamService.onStatus = { err -> runOnUiThread { ui.status = err } }
+                        try {
+                            ContextCompat.startForegroundService(
+                                this,
+                                Intent(this, CameraStreamService::class.java).putExtra(CameraStreamService.EXTRA_FRONT, useFront)
+                            )
+                            ui.status = if (useFront) "Canlı ön kamera yayını aktif" else "Canlı arka kamera yayını aktif"
+                        } catch (e: Exception) {
+                            val reason = "Kamera servisi başlatılamadı (arka plan kısıtı): ${e.message}"
+                            ui.status = reason
+                            send("CAMERA_BLOCKED") { put("reason", reason) }
+                        }
+                    }
+                }
+            }
+            "CAMERA_BLOCKED" -> {
+                if (isController) {
+                    ui.camStreaming = false
+                    ui.status = msg.optString("reason", "Görüşme nedeniyle kamera engellendi")
+                }
+            }
+            "CAMERA_STREAM_STOP" -> {
+                if (isTarget) {
+                    try { stopService(Intent(this, CameraStreamService::class.java)) } catch (_: Exception) {}
+                    ui.status = "Canlı kamera yayını durduruldu"
+                }
+            }
+            "CAMERA_FRAME" -> {
+                if (isController) {
+                    val b64 = msg.optString("data")
+                    if (b64.isNotEmpty() && !decodeExecutor.isShutdown) {
+                        decodeExecutor.execute {
+                            try {
+                                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                if (bmp != null) {
+                                    runOnUiThread { ui.camPhoto = bmp }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            }
+            "CAMERA_REQ" -> {
+                if (isTarget) {
+                    if (CallGuard.isInCall(this)) {
+                        ui.status = "Görüşme aktif olduğu için fotoğraf çekilmedi"
+                        send("CAMERA_BLOCKED") { put("reason", "Hedef cihazda görüşme aktif — kamera engellendi") }
+                    } else {
+                        val useFront = msg.optString("lens", "BACK") == "FRONT"
+                        ui.status = if (useFront) "Ön kameradan fotoğraf çekiliyor..." else "Arka kameradan fotoğraf çekiliyor..."
+                        CameraCaptureHelper.captureSinglePhotoBase64(
+                            context = this,
+                            useFront = useFront,
+                            onResult = { b64 ->
+                                if (b64 != null) {
+                                    SessionHolder.signalingClient?.sendSignal(JSONObject().apply {
+                                        put("type", "CAMERA_PHOTO")
+                                        put("data", b64)
+                                    }, 1)
+                                }
+                            },
+                            onError = { err ->
+                                runOnUiThread { ui.status = err }
+                                send("CAMERA_BLOCKED") { put("reason", err) }
+                            }
+                        )
+                    }
+                }
+            }
+            "RING_ALARM" -> {
+                if (isTarget) {
+                    playFindPhoneRingtone()
+                    ui.status = "Cihazı bul zili çalıyor"
+                }
+            }
+            "FILE_LIST_REQ" -> {
+                if (isTarget) {
+                    val client = SessionHolder.signalingClient ?: return
+                    worker.execute { TargetCommandHelper.sendFileList(this, client) }
+                }
+            }
+            "FILE_LIST_RES" -> {
+                if (isController) {
+                    val arr = msg.optJSONArray("files")
+                    val list = mutableListOf<RemoteFile>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            list.add(RemoteFile(o.optString("name"), o.optLong("size")))
+                        }
+                    }
+                    ui.files = list
+                    val err = msg.optString("error")
+                    ui.status = if (err.isNotEmpty()) err else "${list.size} dosya listelendi"
+                }
+            }
+            "FILE_GET_REQ" -> {
+                if (isTarget) {
+                    val client = SessionHolder.signalingClient ?: return
+                    val name = msg.optString("name")
+                    worker.execute {
+                        TargetCommandHelper.sendFile(this, name, client) { st ->
+                            runOnUiThread { ui.status = st }
+                        }
+                    }
+                }
+            }
+            "FILE_ERR" -> {
+                if (isController) {
+                    ui.downloading = null
+                    ui.incoming = null
+                    ui.status = msg.optString("reason", "Dosya alınamadı")
+                }
+            }
+            "FILE_CHUNK" -> {
+                if (isController) receiveChunk(msg)
+            }
+            "FILE_DONE" -> {
+                if (isController) handleFileDone(msg)
+            }
+            "FILE_PUSH_CHUNK" -> {
+                if (isTarget) worker.execute { TargetCommandHelper.handlePushChunk(msg) }
+            }
+            "FILE_PUSH_DONE" -> {
+                if (isTarget) {
+                    val client = SessionHolder.signalingClient
+                    worker.execute {
+                        TargetCommandHelper.handlePushDone(this, msg, client) { st ->
+                            runOnUiThread { ui.status = st }
+                        }
+                    }
+                }
+            }
+            "FILE_PUSH_RES" -> {
+                if (isController) {
+                    ui.pushingFile = null
+                    ui.status = if (msg.optBoolean("ok", false)) {
+                        "Hedefe kaydedildi: ${msg.optString("path")}"
+                    } else {
+                        "Dosya gönderilemedi: ${msg.optString("reason")}"
+                    }
+                }
+            }
+            "CHAT_MSG" -> {
+                ui.chat.add(ChatLine(false, msg.optString("text")))
+                ui.status = "Yeni mesaj"
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Dosya aktarımı
+
+    private fun receiveChunk(msg: JSONObject) {
+        val name = msg.optString("name")
+        val idx = msg.optInt("idx", -1)
+        val total = msg.optInt("total", -1)
+        val b64 = msg.optString("data")
+        if (idx < 0 || idx >= MAX_CHUNKS || name != ui.downloading || b64.isEmpty()) return
+
+        ui.lastChunkAt = System.currentTimeMillis()
+        val existing = ui.incoming
+        val inc = if (existing != null && existing.name == name) {
+            if (total > 0 && existing.expectedTotal <= 0) existing.expectedTotal = total
+            existing
+        } else {
+            IncomingFile(name, total).also { ui.incoming = it }
+        }
+
+        worker.execute {
+            try {
+                if (!inc.chunks.containsKey(idx)) {
+                    inc.chunks[idx] = Base64.decode(b64, Base64.DEFAULT)
+                    val count = inc.chunks.size
+                    runOnUiThread {
+                        inc.received = count
+                        if (inc.expectedTotal > 0 && count >= inc.expectedTotal) {
+                            finalizeDownload(name, inc.expectedTotal, inc)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun handleFileDone(msg: JSONObject) {
+        val name = msg.optString("name")
+        val totalChunks = msg.optInt("totalChunks", 0)
+        val inc = ui.incoming ?: return
+        if (name != ui.downloading || inc.name != name || totalChunks <= 0) return
+        inc.expectedTotal = totalChunks
+        if (inc.chunks.size >= totalChunks) {
+            finalizeDownload(name, totalChunks, inc)
+        }
+    }
+
+    private fun finalizeDownload(name: String, totalChunks: Int, inc: IncomingFile) {
+        if (ui.downloading != name) return
+        ui.downloading = null
+        ui.incoming = null
+        worker.execute {
+            val out = ByteArrayOutputStream()
+            var complete = true
+            for (i in 0 until totalChunks) {
+                val part = inc.chunks[i]
+                if (part == null) {
+                    complete = false
+                    break
+                }
+                out.write(part)
+            }
+            if (!complete) {
+                runOnUiThread { ui.status = "Dosya eksik geldi, tekrar deneyin" }
+                return@execute
+            }
+            val saved = FileSaver.save(this, name, out.toByteArray())
+            runOnUiThread {
+                ui.status = if (saved != null) "İndirildi: $saved" else "Dosya kaydedilemedi"
+            }
+        }
+    }
+
+    private fun sendFileToTarget(uri: Uri) {
+        var displayName = "dosya_${System.currentTimeMillis()}"
+        var fileSize = -1L
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (nIdx >= 0 && !c.isNull(nIdx)) displayName = c.getString(nIdx)
+                if (sIdx >= 0 && !c.isNull(sIdx)) fileSize = c.getLong(sIdx)
+            }
+        }
+        if (fileSize > MAX_FILE_BYTES) {
+            ui.status = "Dosya 20 MB sınırını aşıyor"
+            return
+        }
+        ui.pushingFile = displayName
+        ui.status = "Hedefe gönderiliyor: $displayName"
+        worker.execute {
+            val client = SessionHolder.signalingClient
+            if (client == null) {
+                runOnUiThread { ui.pushingFile = null; ui.status = "Bağlantı yok" }
+                return@execute
+            }
+            try {
+                val input = contentResolver.openInputStream(uri)
+                if (input == null) {
+                    runOnUiThread { ui.pushingFile = null; ui.status = "Dosya açılamadı" }
+                    return@execute
+                }
+                val buf = ByteArray(CHUNK_SIZE)
+                var idx = 0
+                var sentBytes = 0L
+                input.use { stream ->
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        sentBytes += read
+                        if (sentBytes > MAX_FILE_BYTES) {
+                            runOnUiThread { ui.pushingFile = null; ui.status = "Dosya 20 MB sınırını aşıyor" }
+                            return@execute
+                        }
+                        val b64 = Base64.encodeToString(buf, 0, read, Base64.NO_WRAP)
+                        val ok = client.sendBlocking(JSONObject().apply {
+                            put("type", "FILE_PUSH_CHUNK")
+                            put("name", displayName)
+                            put("idx", idx)
+                            put("data", b64)
+                        })
+                        if (!ok) {
+                            runOnUiThread { ui.pushingFile = null; ui.status = "Gönderim yarıda kesildi" }
+                            return@execute
+                        }
+                        idx++
+                        if (idx % 10 == 0) Thread.sleep(20)
+                    }
+                }
+                client.sendBlocking(JSONObject().apply {
+                    put("type", "FILE_PUSH_DONE")
+                    put("name", displayName)
+                    put("totalChunks", idx)
+                })
+            } catch (e: Exception) {
+                runOnUiThread { ui.pushingFile = null; ui.status = "Gönderim hatası: ${e.message}" }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Yardımcılar
+
+    private fun triggerFallbackOnce() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            RemoteControlAccessibilityService.instance?.captureFallbackFrame { b64 ->
+                SessionHolder.signalingClient?.sendSignal(JSONObject().apply {
+                    put("type", "SCREEN_FRAME")
+                    put("mode", "FALLBACK")
+                    put("data", b64)
+                }, 0)
+            }
+        }
+    }
+
+    private fun playFindPhoneRingtone() {
+        try {
+            activeRingtone?.stop()
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val rt = RingtoneManager.getRingtone(applicationContext, uri)
+            activeRingtone = rt
+            rt?.play()
+            mainHandler.postDelayed({
+                try {
+                    rt?.stop()
+                } catch (_: Exception) {
+                }
+            }, 6000L)
+        } catch (_: Exception) {
+        }
+    }
+
+    private companion object {
+        const val CHUNK_SIZE = 24 * 1024
+        const val MAX_FILE_BYTES = 20L * 1024L * 1024L
+        const val MAX_CHUNKS = 1000
+    }
+}

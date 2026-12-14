@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">DriodGPP</string>
+    <string name="accessibility_service_label">DriodGPP Uzaktan Kontrol</string>
+</resources>
