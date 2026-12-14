@@ -1,0 +1,549 @@
+package com.droidlink.remote.ui
+
+import android.app.Activity
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.BatteryStd
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import java.util.Locale
+import kotlin.math.hypot
+
+@Composable
+fun SessionScreen(ui: UiState, act: Actions) {
+    if (ui.role != "controller") {
+        EmptyHint("Canlı oturum yalnızca Kontrol Eden modunda kullanılır.")
+        return
+    }
+    val bmp = ui.frame
+    val frameRatio = if (bmp != null && bmp.height > 0) {
+        (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.40f, 2.3f)
+    } else {
+        9f / 19.5f
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
+        HudRow(ui)
+        ModeToggleRow(ui)
+        Box(
+            modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            LiveMirror(
+                ui, act,
+                Modifier
+                    .then(
+                        if (frameRatio >= 1f) Modifier.fillMaxWidth().aspectRatio(frameRatio)
+                        else Modifier.fillMaxHeight().aspectRatio(frameRatio)
+                    )
+                    .clip(RoundedCornerShape(18.dp))
+                    .border(
+                        width = if (ui.controlEnabled) 1.5.dp else 0.75.dp,
+                        color = if (ui.controlEnabled) Pal.Green.copy(alpha = 0.75f) else Pal.Line,
+                        shape = RoundedCornerShape(18.dp)
+                    )
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+            listOf("AUTO" to "Oto", "LOW" to "Düşük", "MEDIUM" to "Denge", "HIGH" to "Akıcı").forEach { (code, label) ->
+                AppButton(
+                    text = label,
+                    onClick = { act.setQuality(code) },
+                    modifier = Modifier.weight(1f),
+                    primary = ui.quality == code
+                )
+            }
+            if (ui.streamMode != "LIVE") {
+                AppButton(
+                    text = "",
+                    onClick = { act.send("SCREEN_SHARE_START_REQ") },
+                    modifier = Modifier.weight(0.6f),
+                    primary = false,
+                    icon = Icons.Rounded.Cast
+                )
+            }
+            if (ui.frame != null) {
+                AppButton(
+                    text = "",
+                    onClick = { act.saveCurrentFrame() },
+                    modifier = Modifier.weight(0.6f),
+                    primary = false,
+                    icon = Icons.Rounded.CameraAlt
+                )
+            }
+            AppButton(
+                text = "",
+                onClick = { ui.fullscreen = true },
+                modifier = Modifier.weight(0.6f),
+                primary = false,
+                icon = Icons.Rounded.Fullscreen
+            )
+        }
+        if (ui.controlEnabled) {
+            if (ui.keyboardOpen) KeyboardBar(act)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .background(Pal.Card, RoundedCornerShape(16.dp))
+                    .border(0.75.dp, Pal.Line, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton({ act.send("SYSTEM_ACTION") { put("action", "BACK") } }, Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.ArrowBack, contentDescription = "Geri", tint = Pal.Text)
+                }
+                IconButton({ act.send("SYSTEM_ACTION") { put("action", "HOME") } }, Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Home, contentDescription = "Ana Ekran", tint = Pal.Text)
+                }
+                IconButton({ act.send("SYSTEM_ACTION") { put("action", "RECENTS") } }, Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Apps, contentDescription = "Son Uygulamalar", tint = Pal.Text)
+                }
+                IconButton({ ui.keyboardOpen = !ui.keyboardOpen }, Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Keyboard, contentDescription = "Klavye", tint = if (ui.keyboardOpen) Pal.Accent else Pal.Text)
+                }
+                IconButton({ act.send("SYSTEM_ACTION") { put("action", "POWER_MENU") } }, Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.RestartAlt, contentDescription = "Güç Menüsü", tint = Pal.Accent)
+                }
+                IconButton({ act.send("SYSTEM_ACTION") { put("action", "LOCK") } }, Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.PowerSettingsNew, contentDescription = "Kilitle", tint = Pal.Red)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeToggleRow(ui: UiState) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp, bottom = 2.dp)
+            .background(Pal.Glass, RoundedCornerShape(14.dp))
+            .border(0.75.dp, Pal.Line, RoundedCornerShape(14.dp))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        ModeSegment(
+            label = "Sadece İzleme",
+            selected = !ui.controlEnabled,
+            activeColor = Pal.Accent,
+            icon = Icons.Rounded.Visibility,
+            modifier = Modifier.weight(1f)
+        ) {
+            ui.controlEnabled = false
+            ui.keyboardOpen = false
+        }
+        ModeSegment(
+            label = "Kontrol Açık",
+            selected = ui.controlEnabled,
+            activeColor = Pal.Green,
+            icon = Icons.Rounded.TouchApp,
+            modifier = Modifier.weight(1f)
+        ) {
+            ui.controlEnabled = true
+        }
+    }
+}
+
+@Composable
+private fun ModeSegment(
+    label: String,
+    selected: Boolean,
+    activeColor: Color,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) activeColor.copy(alpha = 0.24f) else Color.Transparent)
+            .border(
+                width = if (selected) 0.75.dp else 0.dp,
+                color = if (selected) activeColor.copy(alpha = 0.65f) else Color.Transparent,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp, horizontal = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = if (selected) Color.White else Pal.Muted,
+            modifier = Modifier.padding(end = 6.dp)
+        )
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) Color.White else Pal.Muted
+        )
+    }
+}
+
+@Composable
+private fun HudRow(ui: UiState) {
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        HudPills(ui)
+    }
+}
+
+@Composable
+private fun HudPills(ui: UiState) {
+    val ms = ui.latencyMs
+    if (ms != null) {
+        val c = if (ms < 80) Pal.Green else if (ms < 200) Pal.Amber else Pal.Red
+        Pill("$ms ms", c, showDot = true)
+    } else {
+        Pill("— ms", Pal.Muted)
+    }
+    Pill("${ui.fps} FPS", if (ui.fps >= 4) Pal.Green else Pal.Amber)
+    Pill(
+        text = if (ui.controlEnabled) "Kontrol" else "İzleme",
+        color = if (ui.controlEnabled) Pal.Green else Pal.Accent,
+        showDot = true
+    )
+    if (ui.callProtected) Pill("Arama Koruması", Pal.Amber)
+    if (ui.streamMode == "FALLBACK") Pill("Yedek Mod", Pal.Amber) else if (ui.streamMode == "LIVE") Pill("Tam FPS", Pal.Green)
+    val b = ui.battery
+    if (b != null) {
+        Pill(
+            text = "%$b",
+            color = Pal.Green,
+            icon = if (ui.charging) Icons.Rounded.BatteryChargingFull else Icons.Rounded.BatteryStd
+        )
+    }
+    Pill("Şifreli", Pal.Accent, icon = Icons.Rounded.Lock)
+}
+
+@Composable
+fun LiveMirror(ui: UiState, act: Actions, modifier: Modifier) {
+    val bmp = ui.frame
+    var scale by remember { mutableFloatStateOf(1f) }
+    var panX by remember { mutableFloatStateOf(0f) }
+    var panY by remember { mutableFloatStateOf(0f) }
+
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .background(Color.Black)
+            .pointerInput(ui.controlEnabled, bmp) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downTime = System.currentTimeMillis()
+                    val startPos = down.position
+                    var lastPos = startPos
+                    var moved = false
+                    var multiTouch = false
+                    val slop = viewConfiguration.touchSlop
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2) {
+                            multiTouch = true
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val newScale = (scale * zoomChange).coerceIn(1f, 4f)
+                            scale = newScale
+                            if (newScale > 1f) {
+                                val maxOffsetX = (size.width * (newScale - 1f)) / 2f
+                                val maxOffsetY = (size.height * (newScale - 1f)) / 2f
+                                panX = (panX + panChange.x).coerceIn(-maxOffsetX, maxOffsetX)
+                                panY = (panY + panChange.y).coerceIn(-maxOffsetY, maxOffsetY)
+                            } else {
+                                panX = 0f
+                                panY = 0f
+                            }
+                            event.changes.forEach { it.consume() }
+                            if (pressedCount == 0) break
+                            continue
+                        }
+
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        lastPos = change.position
+                        if (!moved && hypot(lastPos.x - startPos.x, lastPos.y - startPos.y) > slop) {
+                            moved = true
+                        }
+                        if (moved && ui.controlEnabled && !multiTouch) change.consume()
+                        if (!change.pressed) break
+                    }
+
+                    if (multiTouch || !ui.controlEnabled) return@awaitEachGesture
+
+                    val boxW = size.width.coerceAtLeast(1).toFloat()
+                    val boxH = size.height.coerceAtLeast(1).toFloat()
+
+                    fun toUnzoomed(pX: Float, pY: Float): Pair<Float, Float> {
+                        val cx = boxW / 2f
+                        val cy = boxH / 2f
+                        val ux = (pX - cx - panX) / scale + cx
+                        val uy = (pY - cy - panY) / scale + cy
+                        return ux to uy
+                    }
+
+                    val (imgLeft, imgTop, imgW, imgH) = if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                        val imgRatio = bmp.width.toFloat() / bmp.height.toFloat()
+                        val boxRatio = boxW / boxH
+                        if (imgRatio > boxRatio) {
+                            val rw = boxW
+                            val rh = boxW / imgRatio
+                            listOf(0f, (boxH - rh) / 2f, rw, rh)
+                        } else {
+                            val rh = boxH
+                            val rw = boxH * imgRatio
+                            listOf((boxW - rw) / 2f, 0f, rw, rh)
+                        }
+                    } else {
+                        listOf(0f, 0f, boxW, boxH)
+                    }
+
+                    val (uStartX, uStartY) = toUnzoomed(startPos.x, startPos.y)
+                    val sx = ((uStartX - imgLeft) / imgW).coerceIn(0f, 1f).toDouble()
+                    val sy = ((uStartY - imgTop) / imgH).coerceIn(0f, 1f).toDouble()
+
+                    if (!moved) {
+                        val heldMs = System.currentTimeMillis() - downTime
+                        act.send("TOUCH_TAP") {
+                            put("xRatio", sx)
+                            put("yRatio", sy)
+                            if (heldMs >= 450L) put("durationMs", 600L)
+                        }
+                    } else {
+                        val (uEndX, uEndY) = toUnzoomed(lastPos.x, lastPos.y)
+                        val ex = ((uEndX - imgLeft) / imgW).coerceIn(0f, 1f).toDouble()
+                        val ey = ((uEndY - imgTop) / imgH).coerceIn(0f, 1f).toDouble()
+                        act.send("TOUCH_SWIPE") {
+                            put("x1", sx)
+                            put("y1", sy)
+                            put("x2", ex)
+                            put("y2", ey)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Canlı hedef ekranı",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = panX
+                        translationY = panY
+                    }
+            )
+            if (scale > 1.05f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(Color(0xCC0F172A))
+                        .border(0.75.dp, Pal.Accent.copy(alpha = 0.6f), RoundedCornerShape(99.dp))
+                        .clickable {
+                            scale = 1f
+                            panX = 0f
+                            panY = 0f
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = String.format(Locale.getDefault(), "%.1fx · Sıfırla", scale),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Pal.Text
+                    )
+                }
+            }
+        } else {
+            Text(
+                "Hedef cihazda ekran yakalamayı başlatın",
+                fontSize = 12.sp,
+                color = Pal.Muted,
+                modifier = Modifier.padding(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeyboardBar(act: Actions) {
+    var text by remember { mutableStateOf("") }
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.padding(bottom = 6.dp)
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                placeholder = { Text("Hedefe yaz…") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f)
+            )
+            AppButton("Gönder", {
+                val t = text
+                if (t.isNotEmpty()) {
+                    act.send("TYPE_TEXT") { put("text", t) }
+                    text = ""
+                }
+            }, icon = Icons.Rounded.Send)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            AppButton("Sil", { act.send("TYPE_KEY") { put("key", "DEL") } }, Modifier.weight(1f), primary = false)
+            AppButton("Enter", { act.send("TYPE_KEY") { put("key", "ENTER") } }, Modifier.weight(1f), primary = false)
+        }
+    }
+}
+
+@Composable
+fun FullscreenLive(ui: UiState, act: Actions) {
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        val window = (view.context as? Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        LiveMirror(ui, act, Modifier.fillMaxSize())
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(14.dp)
+                .background(Color(0xB8090B10), RoundedCornerShape(12.dp))
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            HudPills(ui)
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(12.dp)
+                .fillMaxWidth()
+        ) {
+            if (ui.controlEnabled && ui.keyboardOpen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xE60F172A), RoundedCornerShape(16.dp))
+                        .padding(8.dp)
+                ) {
+                    KeyboardBar(act)
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xCC121620), RoundedCornerShape(18.dp))
+                    .padding(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppButton(
+                    text = if (ui.controlEnabled) "İzle" else "Kontrol Aç",
+                    onClick = { ui.controlEnabled = !ui.controlEnabled },
+                    modifier = Modifier.weight(1.2f),
+                    primary = ui.controlEnabled,
+                    container = if (ui.controlEnabled) Pal.Green.copy(alpha = 0.85f) else null,
+                    icon = if (ui.controlEnabled) Icons.Rounded.Visibility else Icons.Rounded.TouchApp
+                )
+                if (ui.controlEnabled) {
+                    listOf("BACK" to "Geri", "HOME" to "Ana", "RECENTS" to "Son").forEach { (a, label) ->
+                        AppButton(
+                            text = label,
+                            onClick = { act.send("SYSTEM_ACTION") { put("action", a) } },
+                            modifier = Modifier.weight(0.9f),
+                            primary = false
+                        )
+                    }
+                    IconButton(onClick = { ui.keyboardOpen = !ui.keyboardOpen }) {
+                        Icon(Icons.Rounded.Keyboard, contentDescription = "Klavye", tint = if (ui.keyboardOpen) Pal.Accent else Pal.Text)
+                    }
+                }
+                IconButton(onClick = { ui.fullscreen = false }) {
+                    Icon(Icons.Rounded.FullscreenExit, contentDescription = "Küçült", tint = Pal.Red)
+                }
+            }
+        }
+    }
+}
