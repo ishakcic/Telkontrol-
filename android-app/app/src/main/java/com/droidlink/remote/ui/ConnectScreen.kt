@@ -1,0 +1,500 @@
+package com.droidlink.remote.ui
+
+import android.os.Build
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.droidlink.remote.BuildConfig
+import com.droidlink.remote.network.SignalingClient
+import com.droidlink.remote.security.QrUtils
+
+@Composable
+fun ConnectScreen(ui: UiState, act: Actions) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        val upd = ui.updateInfo
+        if (upd != null) {
+            Panel("Güncelleme Mevcut · v${upd.version}") {
+                val prog = ui.updateProgress
+                if (prog != null) {
+                    ProgressBar(prog / 100f)
+                    Text("İndiriliyor: %$prog", fontSize = 11.sp, color = Pal.Accent)
+                } else {
+                    AppButton(
+                        text = "İndir ve Yükle (v${upd.version})",
+                        onClick = { act.installUpdate() },
+                        modifier = Modifier.fillMaxWidth(),
+                        icon = Icons.Rounded.Refresh
+                    )
+                }
+            }
+        }
+
+        BrokerSelectorPanel(ui, act)
+
+        if (BuildConfig.APP_ROLE == "controller") {
+            ControllerConnect(ui, act)
+        } else {
+            TargetSetup(ui, act)
+        }
+    }
+}
+
+@Composable
+private fun BrokerSelectorPanel(ui: UiState, act: Actions) {
+    var customBroker by remember(ui.brokerUrl) { mutableStateOf(ui.brokerUrl) }
+    val isPreset = SignalingClient.BROKERS.any { it.url == ui.brokerUrl }
+    var showCustom by remember(ui.brokerUrl) { mutableStateOf(!isPreset) }
+    val accent = accentColor(ui.accentId)
+
+    Panel("Sinyalleşme Kanalı (WebRTC)") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (ui.role == "controller") "Otomatik Kanal Bulma" else "Otomatik Kanal Yedekleme",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Pal.Text
+                )
+                Text(
+                    text = if (ui.role == "controller")
+                        "Server hangi sunucudaysa otomatik bulup bağlanır"
+                    else
+                        "Kanal erişilemezse otomatik çalışan sunucuya geçer",
+                    fontSize = 11.sp,
+                    color = Pal.Muted
+                )
+            }
+            Switch(
+                checked = ui.autoBroker,
+                onCheckedChange = { act.setAutoBroker(it) },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = accent,
+                    uncheckedThumbColor = Pal.Muted,
+                    uncheckedTrackColor = Pal.CardElevated
+                )
+            )
+        }
+
+        if (ui.channelScanning && ui.role == "controller") {
+            Pill("Diğer kanallar taranıyor...", Pal.Accent, showDot = true)
+        }
+
+        val options = SignalingClient.BROKERS.map { it.label to it.url } + ("Özel" to "__CUSTOM__")
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            options.chunked(3).forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    rowItems.forEach { (label, url) ->
+                        val isCustomBtn = url == "__CUSTOM__"
+                        val selected = if (isCustomBtn) showCustom else (ui.brokerUrl == url && !showCustom)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.06f))
+                                .border(
+                                    0.75.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.12f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    if (isCustomBtn) {
+                                        showCustom = true
+                                    } else {
+                                        showCustom = false
+                                        act.setBroker(url)
+                                    }
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) Color.White else Pal.Muted,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (showCustom) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = customBroker,
+                    onValueChange = { customBroker = it },
+                    placeholder = { Text("wss://sunucu:8884/mqtt") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                    modifier = Modifier.weight(1f)
+                )
+                AppButton("Uygula", { act.setBroker(customBroker) }, primary = false)
+            }
+        }
+        Text(
+            "Aktif kanal: ${SignalingClient.brokerLabel(ui.brokerUrl)} · Bağlantı kurulunca görüntü ve kontrol WebRTC P2P üzerinden akar.",
+            fontSize = 11.sp,
+            color = Pal.Muted
+        )
+    }
+}
+
+@Composable
+private fun ControllerConnect(ui: UiState, act: Actions) {
+    val clipboard = LocalClipboardManager.current
+    var deviceName by remember { mutableStateOf("") }
+    val isConnectedOrWaiting = ui.roomActive || ui.peerConnected
+    val masked = ui.hidePinOnScreen && !ui.pinRevealed
+
+    Panel("Hızlı Eşleşme") {
+        AppButton(
+            text = "QR Kodu Tara",
+            onClick = { act.scanQr() },
+            modifier = Modifier.fillMaxWidth(),
+            icon = Icons.Rounded.QrCodeScanner
+        )
+        OutlinedTextField(
+            value = ui.pinInput,
+            onValueChange = { ui.pinInput = it },
+            label = { Text("20 karakterli güvenlik kodu") },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            visualTransformation = if (masked) PasswordVisualTransformation() else VisualTransformation.None,
+            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppButton(
+                text = "Yapıştır",
+                onClick = { clipboard.getText()?.text?.let { ui.pinInput = it } },
+                modifier = Modifier.weight(0.9f),
+                primary = false,
+                icon = Icons.Rounded.ContentPaste
+            )
+            AppButton(
+                text = if (isConnectedOrWaiting) "Bağlantıyı Kes" else "Bağlan",
+                onClick = {
+                    if (isConnectedOrWaiting) act.disconnect() else act.connectController(ui.pinInput)
+                },
+                modifier = Modifier.weight(1.1f),
+                container = if (isConnectedOrWaiting) Pal.Red.copy(alpha = 0.88f) else null,
+                icon = if (isConnectedOrWaiting) Icons.Rounded.LinkOff else Icons.Rounded.Link
+            )
+        }
+        if (ui.roomActive && !ui.peerConnected) {
+            AppButton(
+                text = "Yeniden Bağlan",
+                onClick = { act.reconnectNow() },
+                modifier = Modifier.fillMaxWidth(),
+                primary = false,
+                icon = Icons.Rounded.Refresh
+            )
+        }
+    }
+
+    Panel("Kayıtlı Cihazlar") {
+        if (ui.pinInput.trim().length >= 8) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = deviceName,
+                    onValueChange = { deviceName = it },
+                    placeholder = { Text("Cihaz adı (ör. Ev Telefonu)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                )
+                AppButton("Kaydet", {
+                    act.saveDevice(deviceName, ui.pinInput)
+                    deviceName = ""
+                }, primary = false)
+            }
+        }
+        if (ui.savedDevices.isEmpty()) {
+            Text(
+                "Kod girdikten sonra cihazı kaydedip tek dokunuşla bağlanabilirsiniz.",
+                fontSize = 12.sp,
+                color = Pal.Muted
+            )
+        } else {
+            AppButton(
+                text = if (ui.checkingSavedOnline) "Cihaz durumları kontrol ediliyor..." else "Çevrimiçi Durumunu Yenile",
+                onClick = { act.checkSavedDevicesOnline() },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !ui.checkingSavedOnline,
+                primary = false,
+                icon = Icons.Rounded.Refresh
+            )
+            ui.savedDevices.forEach { dev ->
+                val thisActive = isConnectedOrWaiting && ui.pinInput.trim() == dev.pin.trim()
+                val cleanDevPin = dev.pin.filter { !it.isWhitespace() }
+                val onlineState = if (ui.savedOnlineMap.containsKey(cleanDevPin)) ui.savedOnlineMap[cleanDevPin] else false
+                val statusLabel = when {
+                    thisActive && ui.peerConnected -> "Bağlı"
+                    ui.savedOnlineMap.containsKey(cleanDevPin) && onlineState == null -> "Kontrol..."
+                    onlineState == true -> "Çevrimiçi"
+                    else -> "Çevrimdışı"
+                }
+                val statusColor = when {
+                    (thisActive && ui.peerConnected) || onlineState == true -> Pal.Green
+                    ui.savedOnlineMap.containsKey(cleanDevPin) && onlineState == null -> Pal.Amber
+                    else -> Pal.Muted
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(12.dp))
+                        .border(0.75.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(dev.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Pal.Text)
+                            Pill(statusLabel, statusColor, showDot = true)
+                        }
+                        val pinTxt = if (masked) "••••-••••-••••-••••-••••" else dev.pin
+                        val chTxt = if (dev.brokerUrl.isNotEmpty()) " · ${SignalingClient.brokerLabel(dev.brokerUrl)}" else ""
+                        Text(
+                            pinTxt + chTxt,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Pal.Muted
+                        )
+                    }
+                    AppButton(
+                        text = if (thisActive) "Kes" else "Bağlan",
+                        onClick = {
+                            if (thisActive) {
+                                act.disconnect()
+                            } else {
+                                ui.pinInput = dev.pin
+                                act.connectController(dev.pin)
+                            }
+                        },
+                        container = if (thisActive) Pal.Red.copy(alpha = 0.88f) else null
+                    )
+                    IconButton(onClick = { act.removeDevice(dev.pin) }) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Sil", tint = Pal.Muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TargetSetup(ui: UiState, act: Actions) {
+    val clipboard = LocalClipboardManager.current
+    val qrPayload = remember(ui.pin, ui.brokerUrl) { "DL1|${ui.pin}|${ui.brokerUrl}" }
+    val qr = remember(qrPayload) { QrUtils.generateQrBitmap(qrPayload, 420) }
+    val isConnectedOrWaiting = ui.roomActive || ui.peerConnected
+    val masked = ui.hidePinOnScreen && !ui.pinRevealed
+
+    Panel("Server Eşleşme") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Pill(
+                text = if (ui.peerConnected) "Kontrol Bağlı" else if (ui.roomActive) "Hazır · Bekleniyor" else "Kapalı",
+                color = if (ui.peerConnected) Pal.Green else if (ui.roomActive) Pal.Accent else Pal.Muted,
+                showDot = true
+            )
+            Pill(
+                text = when {
+                    !ui.a11yOn -> "Erişilebilirlik Kapalı"
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> "Yedek Mod Hazır"
+                    else -> "Kontrol Hazır"
+                },
+                color = if (ui.a11yOn) Pal.Green else Pal.Amber,
+                showDot = true
+            )
+        }
+        if (!ui.batteryOptIgnored) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Pal.Amber.copy(alpha = 0.14f))
+                    .border(0.75.dp, Pal.Amber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .clickable { act.requestBatteryOptimizationExemption() }
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Server'ın hep hazır kalması için pil kısıtlamasını kaldırın",
+                    fontSize = 11.sp,
+                    color = Pal.Text,
+                    modifier = Modifier.weight(1f)
+                )
+                Pill("İzin Ver", Pal.Amber)
+            }
+        }
+        if (masked) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.White.copy(alpha = 0.05f), RoundedCornerShape(14.dp))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.VisibilityOff, contentDescription = null, tint = Pal.Muted, modifier = Modifier.size(32.dp))
+                Text("QR Kod ve Güvenlik Kodu Gizli", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Pal.Text)
+                AppButton(
+                    text = "Kodu Göster",
+                    onClick = { ui.pinRevealed = true },
+                    primary = false,
+                    icon = Icons.Rounded.Visibility
+                )
+            }
+        } else {
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                if (qr != null) {
+                    Image(
+                        bitmap = qr.asImageBitmap(),
+                        contentDescription = "Eşleşme QR kodu",
+                        modifier = Modifier
+                            .size(160.dp)
+                            .background(Color.White, RoundedCornerShape(16.dp))
+                            .padding(10.dp)
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ui.pin.split("-").forEach { part ->
+                    Text(
+                        text = part,
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(8.dp))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
+                            .padding(vertical = 8.dp),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = Pal.Text,
+                        maxLines = 1,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+            if (ui.hidePinOnScreen) {
+                AppButton(
+                    text = "Kodu Gizle",
+                    onClick = { ui.pinRevealed = false },
+                    modifier = Modifier.fillMaxWidth(),
+                    primary = false,
+                    icon = Icons.Rounded.VisibilityOff
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppButton(
+                text = "Kopyala",
+                onClick = { clipboard.setText(AnnotatedString(ui.pin)) },
+                modifier = Modifier.weight(1f),
+                primary = false,
+                icon = Icons.Rounded.ContentCopy
+            )
+            AppButton(
+                text = "Yenile",
+                onClick = { act.regeneratePin() },
+                modifier = Modifier.weight(1f),
+                primary = false,
+                icon = Icons.Rounded.Refresh
+            )
+            AppButton(
+                text = "Zil",
+                onClick = { act.stopRing() },
+                modifier = Modifier.weight(0.7f),
+                primary = false,
+                icon = Icons.Rounded.NotificationsOff
+            )
+        }
+    }
+
+    AppButton(
+        text = if (isConnectedOrWaiting) "Bağlantıyı Kes" else "Server'ı Başlat",
+        onClick = { if (isConnectedOrWaiting) act.disconnect() else act.startTarget() },
+        modifier = Modifier.fillMaxWidth(),
+        container = if (isConnectedOrWaiting) Pal.Red.copy(alpha = 0.88f) else null,
+        icon = if (isConnectedOrWaiting) Icons.Rounded.LinkOff else Icons.Rounded.PlayArrow
+    )
+}
