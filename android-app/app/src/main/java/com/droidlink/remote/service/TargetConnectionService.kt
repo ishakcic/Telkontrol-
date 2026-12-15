@@ -1,0 +1,427 @@
+package com.droidlink.remote.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import com.droidlink.remote.network.SignalingClient
+import com.droidlink.remote.ui.MainActivity
+import com.droidlink.remote.ui.SessionHolder
+import org.json.JSONObject
+import java.util.concurrent.Executors
+
+class TargetConnectionService : Service() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newCachedThreadPool()
+    private var activeRingtone: Ringtone? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private var tick = 0
+
+    private val bgTicker = object : Runnable {
+        override fun run() {
+            tick++
+            val now = System.currentTimeMillis()
+            if (SessionHolder.targetPeerConnected && SessionHolder.lastPeerSeenAt > 0L &&
+                now - SessionHolder.lastPeerSeenAt > 15000L
+            ) {
+                SessionHolder.targetPeerConnected = false
+            }
+
+            if (SavedDevices.getSavedRole(this@TargetConnectionService) == "target" &&
+                SavedDevices.isAutoConnectEnabled(this@TargetConnectionService) &&
+                tick % 6 == 0
+            ) {
+                val client = SessionHolder.signalingClient
+                if (client == null) {
+                    ensureConnected()
+                } else if (!client.isConnected()) {
+                    client.reconnectIfNeeded()
+                }
+            }
+
+            if (SessionHolder.uiMessageHandler == null &&
+                SavedDevices.getSavedRole(this@TargetConnectionService) == "target" &&
+                SessionHolder.signalingClient != null
+            ) {
+                val inCall = CallGuard.isInCall(this@TargetConnectionService)
+                val protectActive = SavedDevices.isCallProtectEnabled(this@TargetConnectionService) && inCall
+                ScreenCaptureService.callProtected = protectActive
+
+                if (inCall && CameraCaptureHelper.isStreaming()) {
+                    try {
+                        stopService(Intent(this@TargetConnectionService, CameraStreamService::class.java))
+                    } catch (_: Exception) {
+                    }
+                    sendSignal("CAMERA_BLOCKED") {
+                        put("reason", "Hedef cihazda görüntülü/sesli görüşme başladı — kamera durduruldu")
+                    }
+                }
+
+                if (!SessionHolder.targetPeerConnected && tick % 3 == 0 && SessionHolder.signalingClient?.isConnected() == true) {
+                    sendSignal("peer-joined", 1) { put("role", "target") }
+                }
+                if (SessionHolder.targetPeerConnected && tick % 5 == 0) {
+                    SessionHolder.signalingClient?.sendSignal(
+                        DeviceTelemetry.collect(this@TargetConnectionService, protectActive),
+                        0
+                    )
+                }
+
+                val fallbackDue = if (protectActive) (tick % 4 == 0) else (tick % 2 == 0)
+                if (SessionHolder.targetPeerConnected && !ScreenCaptureService.isRunning &&
+                    fallbackDue && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ) {
+                    RemoteControlAccessibilityService.instance?.captureFallbackFrame { b64 ->
+                        SessionHolder.signalingClient?.sendSignal(JSONObject().apply {
+                            put("type", "SCREEN_FRAME")
+                            put("mode", "FALLBACK")
+                            put("data", b64)
+                        }, 0)
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        isRunning = true
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DroidLink::TargetKeepAlive").apply {
+                acquire(4 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
+        registerNetworkWatchdog()
+        mainHandler.post(bgTicker)
+    }
+
+    private fun registerNetworkWatchdog() {
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (SavedDevices.getSavedRole(this@TargetConnectionService) == "target") {
+                        mainHandler.postDelayed({
+                            val client = SessionHolder.signalingClient
+                            if (client == null) ensureConnected() else client.reconnectIfNeeded()
+                        }, 800L)
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            netCallback = cb
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        createChannel()
+        val stealth = SavedDevices.isStealthNotification(this)
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(if (stealth) "Sistem Senkronizasyonu" else "DriodGPP Hedef Servisi")
+            .setContentText(if (stealth) "Arka plan servisi hazır" else "Uzaktan bağlantı için arka planda hazır")
+            .setSmallIcon(if (stealth) android.R.drawable.stat_notify_sync else android.R.drawable.stat_sys_data_bluetooth)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notif)
+        }
+
+        ensureConnected()
+        return START_STICKY
+    }
+
+    private fun ensureConnected() {
+        if (SavedDevices.getSavedRole(this) != "target") return
+        synchronized(SessionHolder) {
+            if (SessionHolder.signalingClient != null) return
+            val pin = SavedDevices.getOrCreateTargetPin(this)
+            val broker = SavedDevices.getBrokerUrl(this)
+            val client = SignalingClient(
+                onMessage = { msg ->
+                    val uiHandler = SessionHolder.uiMessageHandler
+                    if (uiHandler != null) {
+                        uiHandler.invoke(msg)
+                    } else {
+                        mainHandler.post { handleBackgroundTargetMessage(msg) }
+                    }
+                },
+                onStatusChange = { st ->
+                    SessionHolder.uiStatusHandler?.invoke(st)
+                },
+                onConnectionLost = {
+                    SessionHolder.targetPeerConnected = false
+                    SessionHolder.sessionApproved = false
+                    SessionHolder.uiConnectionLostHandler?.invoke()
+                }
+            )
+            SessionHolder.activeRole = "target"
+            SessionHolder.signalingClient = client
+            ScreenCaptureService.signalingClient = client
+            client.connect(pin, "target", broker)
+        }
+    }
+
+    private fun sendSignal(type: String, qos: Int = 1, build: JSONObject.() -> Unit = {}) {
+        val payload = JSONObject().put("type", type)
+        payload.build()
+        SessionHolder.signalingClient?.sendSignal(payload, qos)
+    }
+
+    private fun pushInitialFrameAndAck() {
+        sendSignal("peer-ack")
+        if (ScreenCaptureService.isRunning) {
+            ScreenCaptureService.resendLastFrame()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            RemoteControlAccessibilityService.instance?.captureFallbackFrame { b64 ->
+                sendSignal("SCREEN_FRAME", 0) {
+                    put("mode", "FALLBACK")
+                    put("data", b64)
+                }
+            }
+        }
+    }
+
+    private fun handleBackgroundTargetMessage(msg: JSONObject) {
+        val type = msg.optString("type")
+        val approvalRequired = SavedDevices.isSessionApprovalRequired(this)
+        if (approvalRequired && !SessionHolder.sessionApproved &&
+            type !in setOf("peer-joined", "peer-ack", "peer-bye", "PING", "PONG")
+        ) {
+            sendSignal("SESSION_PENDING") { put("reason", "Hedef cihazda oturum onayı bekleniyor") }
+            return
+        }
+
+        when (type) {
+            "peer-joined" -> {
+                if (approvalRequired) {
+                    SessionHolder.targetPeerConnected = false
+                    SessionHolder.sessionApproved = false
+                    sendSignal("SESSION_PENDING") {
+                        put("reason", "Hedef cihazda bağlantı onayı bekleniyor — uygulamayı açın")
+                    }
+                    return
+                }
+                SessionHolder.targetPeerConnected = true
+                SessionHolder.lastPeerSeenAt = System.currentTimeMillis()
+                pushInitialFrameAndAck()
+            }
+            "peer-ack" -> {
+                SessionHolder.targetPeerConnected = true
+                SessionHolder.lastPeerSeenAt = System.currentTimeMillis()
+            }
+            "peer-bye" -> {
+                SessionHolder.targetPeerConnected = false
+                SessionHolder.sessionApproved = false
+            }
+            "PING" -> {
+                if (approvalRequired && !SessionHolder.sessionApproved) return
+                val wasConnected = SessionHolder.targetPeerConnected
+                SessionHolder.targetPeerConnected = true
+                SessionHolder.lastPeerSeenAt = System.currentTimeMillis()
+                val ts = msg.optLong("ts")
+                ScreenCaptureService.currentLatencyMs = msg.optInt("lastLatencyMs", -1).takeIf { it >= 0 }
+                sendSignal("PONG", 0) { put("ts", ts) }
+                if (!wasConnected) {
+                    pushInitialFrameAndAck()
+                }
+            }
+            "TOUCH_TAP" -> {
+                val duration = msg.optLong("durationMs", 60L).coerceIn(40L, 1200L)
+                RemoteControlAccessibilityService.instance?.performTap(
+                    msg.optDouble("xRatio", 0.5).toFloat(),
+                    msg.optDouble("yRatio", 0.5).toFloat(),
+                    duration
+                )
+            }
+            "TOUCH_SWIPE" -> {
+                RemoteControlAccessibilityService.instance?.performSwipe(
+                    msg.optDouble("x1", 0.5).toFloat(),
+                    msg.optDouble("y1", 0.7).toFloat(),
+                    msg.optDouble("x2", 0.5).toFloat(),
+                    msg.optDouble("y2", 0.3).toFloat()
+                )
+            }
+            "SYSTEM_ACTION" -> {
+                RemoteControlAccessibilityService.instance?.executeSystemAction(msg.optString("action"))
+            }
+            "TYPE_TEXT" -> {
+                val ok = RemoteControlAccessibilityService.instance?.typeText(msg.optString("text")) ?: false
+                sendSignal("TYPE_RES") { put("ok", ok) }
+            }
+            "TYPE_KEY" -> {
+                val acc = RemoteControlAccessibilityService.instance
+                val ok = when (msg.optString("key")) {
+                    "DEL" -> acc?.deleteLast() ?: false
+                    "ENTER" -> acc?.pressEnter() ?: false
+                    else -> false
+                }
+                sendSignal("TYPE_RES") { put("ok", ok) }
+            }
+            "CLIPBOARD_SET" -> {
+                try {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("DroidLink", msg.optString("text")))
+                } catch (_: Exception) {
+                }
+            }
+            "CLIPBOARD_GET_REQ" -> {
+                try {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                    sendSignal("CLIPBOARD_RES") { put("text", txt.take(4000)) }
+                } catch (_: Exception) {
+                    sendSignal("CLIPBOARD_RES") { put("text", "") }
+                }
+            }
+            "AUDIO_ACTION" -> {
+                TargetCommandHelper.adjustAudio(this, msg.optString("action"))
+            }
+            "TORCH_SET" -> {
+                val on = msg.optBoolean("on", false)
+                val ok = CameraCaptureHelper.setTorch(this, on)
+                sendSignal("TORCH_RES") { put("on", CameraCaptureHelper.torchOn); put("ok", ok) }
+            }
+            "APP_LIST_REQ" -> {
+                worker.execute {
+                    val arr = TargetCommandHelper.listInstalledApps(this)
+                    sendSignal("APP_LIST_RES", 1) { put("apps", arr) }
+                }
+            }
+            "APP_LAUNCH_REQ" -> {
+                val ok = TargetCommandHelper.launchApp(this, msg.optString("pkg"))
+                sendSignal("APP_LAUNCH_RES") { put("ok", ok); put("pkg", msg.optString("pkg")) }
+            }
+            "QUALITY_SET" -> {
+                ScreenCaptureService.qualityProfile = msg.optString("profile", "AUTO")
+            }
+            "CAMERA_STREAM_START" -> {
+                sendSignal("CAMERA_BLOCKED") {
+                    put("reason", "Hedef cihaz arka planda · Android 14+ kamera servisi için uygulamayı açın")
+                }
+            }
+            "CAMERA_STREAM_STOP" -> {
+                try {
+                    stopService(Intent(this, CameraStreamService::class.java))
+                } catch (_: Exception) {
+                }
+            }
+            "CAMERA_REQ" -> {
+                if (CallGuard.isInCall(this)) {
+                    sendSignal("CAMERA_BLOCKED") { put("reason", "Hedef cihazda görüşme aktif — kamera engellendi") }
+                } else {
+                    val useFront = msg.optString("lens", "BACK") == "FRONT"
+                    CameraCaptureHelper.captureSinglePhotoBase64(
+                        context = this,
+                        useFront = useFront,
+                        onResult = { b64 ->
+                            if (b64 != null) {
+                                sendSignal("CAMERA_PHOTO", 1) { put("data", b64) }
+                            }
+                        },
+                        onError = { err ->
+                            sendSignal("CAMERA_BLOCKED") { put("reason", err) }
+                        }
+                    )
+                }
+            }
+            "RING_ALARM" -> {
+                try {
+                    activeRingtone?.stop()
+                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    val rt = RingtoneManager.getRingtone(applicationContext, uri)
+                    activeRingtone = rt
+                    rt?.play()
+                    mainHandler.postDelayed({ try { rt?.stop() } catch (_: Exception) {} }, 6000L)
+                } catch (_: Exception) {
+                }
+            }
+            "FILE_LIST_REQ" -> {
+                val client = SessionHolder.signalingClient ?: return
+                worker.execute { TargetCommandHelper.sendFileList(this, client) }
+            }
+            "FILE_GET_REQ" -> {
+                val client = SessionHolder.signalingClient ?: return
+                val name = msg.optString("name")
+                worker.execute { TargetCommandHelper.sendFile(this, name, client) {} }
+            }
+            "FILE_PUSH_CHUNK" -> {
+                TargetCommandHelper.enqueuePushChunk(msg)
+            }
+            "FILE_PUSH_DONE" -> {
+                val client = SessionHolder.signalingClient
+                TargetCommandHelper.enqueuePushDone(this, msg, client) {}
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        isRunning = false
+        mainHandler.removeCallbacks(bgTicker)
+        try {
+            netCallback?.let {
+                (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(it)
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+        worker.shutdownNow()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun createChannel() {
+        val stealth = SavedDevices.isStealthNotification(this)
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            if (stealth) "Sistem Senkronizasyonu" else "DriodGPP Arka Plan Bağlantısı",
+            if (stealth) NotificationManager.IMPORTANCE_MIN else NotificationManager.IMPORTANCE_LOW
+        )
+        getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "droidlink_v17_target_bg"
+        private const val NOTIFICATION_ID = 16001
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+    }
+}
