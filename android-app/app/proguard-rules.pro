@@ -1,0 +1,3 @@
+-keep class org.eclipse.paho.** { *; }
+-keep class com.google.zxing.** { *; }
+-keep class org.webrtc.** { *; }
